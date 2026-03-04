@@ -23,19 +23,22 @@ struct TaskGroup: Identifiable, Codable, Equatable {
     var tasks: [OshitakuTask]
     var notificationsEnabled: Bool
     var notificationTime: Date
+    var lastAutoResetAt: Date?
 
     init(
         id: String = UUID().uuidString,
         name: String,
         tasks: [OshitakuTask],
         notificationsEnabled: Bool = false,
-        notificationTime: Date = TaskGroup.defaultNotificationTime()
+        notificationTime: Date = TaskGroup.defaultNotificationTime(),
+        lastAutoResetAt: Date? = nil
     ) {
         self.id = id
         self.name = name
         self.tasks = tasks
         self.notificationsEnabled = notificationsEnabled
         self.notificationTime = notificationTime
+        self.lastAutoResetAt = lastAutoResetAt
     }
 
     enum CodingKeys: String, CodingKey {
@@ -44,6 +47,7 @@ struct TaskGroup: Identifiable, Codable, Equatable {
         case tasks
         case notificationsEnabled
         case notificationTime
+        case lastAutoResetAt
     }
 
     init(from decoder: Decoder) throws {
@@ -54,6 +58,7 @@ struct TaskGroup: Identifiable, Codable, Equatable {
         tasks = try container.decodeIfPresent([OshitakuTask].self, forKey: .tasks) ?? []
         notificationsEnabled = try container.decodeIfPresent(Bool.self, forKey: .notificationsEnabled) ?? false
         notificationTime = try container.decodeIfPresent(Date.self, forKey: .notificationTime) ?? Self.defaultNotificationTime()
+        lastAutoResetAt = try container.decodeIfPresent(Date.self, forKey: .lastAutoResetAt)
     }
 
     static func defaultNotificationTime() -> Date {
@@ -89,10 +94,13 @@ enum NotificationScheduler {
         let managedIdentifiers = existing.map(\.identifier).filter { $0.hasPrefix(identifierPrefix) }
         center.removePendingNotificationRequests(withIdentifiers: managedIdentifiers)
 
+        let enabledGroups = groups.filter(\.notificationsEnabled)
+        guard !enabledGroups.isEmpty else { return }
+
         let permissionGranted = await requestAuthorizationIfNeeded()
         guard permissionGranted else { return }
 
-        for group in groups where group.notificationsEnabled {
+        for group in enabledGroups {
             var components = Calendar.current.dateComponents([.hour, .minute], from: group.notificationTime)
             components.second = 0
 
@@ -157,6 +165,7 @@ final class TaskStore: ObservableObject {
     @Published private(set) var groups: [TaskGroup]
     @Published private(set) var selectedGroupID: String
     @Published var notificationAlertMessage: String?
+    @Published var notificationAlertCanOpenSettings = false
 
     private let storageKey = "oshitaku.groups.v1"
     private let legacyStorageKey = "oshitaku.tasks.v1"
@@ -199,6 +208,17 @@ final class TaskStore: ObservableObject {
 
     func clearNotificationAlert() {
         notificationAlertMessage = nil
+        notificationAlertCanOpenSettings = false
+    }
+
+    func showNotificationPermissionAlert() {
+        notificationAlertMessage = "通知を使うには、iPhoneの設定でこのアプリの通知を許可してください。"
+        notificationAlertCanOpenSettings = true
+    }
+
+    func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
     }
 
     func selectGroup(id: String) {
@@ -256,7 +276,7 @@ final class TaskStore: ObservableObject {
                     self.saveState(syncNotifications: true)
                 } else {
                     self.groups[idx].notificationsEnabled = false
-                    self.notificationAlertMessage = "通知を使うには、iPhoneの設定でこのアプリの通知を許可してください。"
+                    self.showNotificationPermissionAlert()
                     self.saveState(syncNotifications: true)
                 }
             }
@@ -291,6 +311,33 @@ final class TaskStore: ObservableObject {
         saveState(syncNotifications: false)
     }
 
+    func applyAutomaticResetsIfNeeded(referenceDate: Date = Date()) {
+        let calendar = Calendar.current
+        var didChange = false
+
+        for index in groups.indices {
+            guard groups[index].notificationsEnabled else { continue }
+            guard let resetCheckpoint = Self.resetCheckpoint(for: groups[index], now: referenceDate, calendar: calendar) else {
+                continue
+            }
+            if let last = groups[index].lastAutoResetAt, last >= resetCheckpoint {
+                continue
+            }
+
+            groups[index].tasks = groups[index].tasks.map { task in
+                var updated = task
+                updated.completed = false
+                return updated
+            }
+            groups[index].lastAutoResetAt = resetCheckpoint
+            didChange = true
+        }
+
+        if didChange {
+            saveState(syncNotifications: false)
+        }
+    }
+
     func addTask(emoji: String, name: String) {
         guard let groupIndex = selectedGroupIndex else { return }
 
@@ -322,6 +369,46 @@ final class TaskStore: ObservableObject {
         groups[groupIndex].tasks[taskIndex].name = trimmedName
 
         saveState(syncNotifications: false)
+    }
+
+    func updateTaskName(id: String, name: String) {
+        guard let groupIndex = selectedGroupIndex,
+              let taskIndex = groups[groupIndex].tasks.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+
+        groups[groupIndex].tasks[taskIndex].name = trimmedName
+        saveState(syncNotifications: false)
+    }
+
+    func updateGroupSettings(
+        id: String,
+        name: String,
+        tasks: [OshitakuTask],
+        notificationsEnabled: Bool,
+        notificationTime: Date
+    ) {
+        guard let groupIndex = groups.firstIndex(where: { $0.id == id }) else { return }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+
+        let sanitizedTasks = tasks.map { task in
+            let trimmedTaskName = task.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            var updated = task
+            updated.name = trimmedTaskName.isEmpty ? "おしたく" : trimmedTaskName
+            return updated
+        }
+
+        groups[groupIndex].name = trimmedName
+        groups[groupIndex].tasks = sanitizedTasks
+        groups[groupIndex].notificationsEnabled = notificationsEnabled
+        groups[groupIndex].notificationTime = notificationTime
+        selectedGroupID = id
+        saveState(syncNotifications: true)
     }
 
     func deleteTask(id: String) {
@@ -391,6 +478,17 @@ final class TaskStore: ObservableObject {
     private func normalizedEmoji(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "⭐" : trimmed
+    }
+
+    private static func resetCheckpoint(for group: TaskGroup, now: Date, calendar: Calendar) -> Date? {
+        var components = calendar.dateComponents([.year, .month, .day], from: now)
+        let timeComponents = calendar.dateComponents([.hour, .minute], from: group.notificationTime)
+        components.hour = timeComponents.hour
+        components.minute = timeComponents.minute
+        components.second = 0
+
+        guard let triggerTime = calendar.date(from: components) else { return nil }
+        return now >= triggerTime ? triggerTime : nil
     }
 
     private func saveState(syncNotifications: Bool) {
@@ -542,6 +640,7 @@ struct ContentView: View {
 
 struct HomeView: View {
     @EnvironmentObject private var store: TaskStore
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var showResetAlert = false
     @State private var showCelebration = false
@@ -615,7 +714,7 @@ struct HomeView: View {
                 }
             }
             .padding(.top, 8)
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .background(BoardBackground().ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -656,6 +755,14 @@ struct HomeView: View {
                     showCelebration = false
                 }
             }
+            .onAppear {
+                store.applyAutomaticResetsIfNeeded()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    store.applyAutomaticResetsIfNeeded()
+                }
+            }
         }
     }
 
@@ -678,11 +785,24 @@ struct HomeView: View {
             .padding(10)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
 
+            Image("Ohisama")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 74, height: 74)
+                .shadow(color: Color.yellow.opacity(0.25), radius: 8, y: 2)
+                .accessibilityHidden(true)
+
             Text(encouragementMessage(completed: completedCount, total: totalCount))
                 .font(allDone ? .title2.weight(.bold) : .headline.weight(.semibold))
                 .foregroundStyle(allDone ? Color.green : Color.accentColor)
                 .multilineTextAlignment(.center)
                 .minimumScaleFactor(0.75)
+
+            if totalCount > 0 {
+                Text("タスクをタップすると「できた」になるよ")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("いま: \(store.selectedGroupName)")
@@ -715,118 +835,62 @@ struct HomeView: View {
     }
 }
 
+private struct BoardBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var topColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.15, green: 0.21, blue: 0.29)
+            : Color(red: 0.93, green: 0.97, blue: 1.00)
+    }
+
+    private var bottomColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.24, green: 0.19, blue: 0.16)
+            : Color(red: 1.00, green: 0.96, blue: 0.90)
+    }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [topColor, bottomColor],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            Circle()
+                .fill(Color.white.opacity(colorScheme == .dark ? 0.08 : 0.26))
+                .frame(width: 280, height: 280)
+                .blur(radius: 6)
+                .offset(x: -140, y: -250)
+
+            Circle()
+                .fill(Color.orange.opacity(colorScheme == .dark ? 0.06 : 0.10))
+                .frame(width: 240, height: 240)
+                .blur(radius: 10)
+                .offset(x: 170, y: -170)
+        }
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject private var store: TaskStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var taskSheet: TaskEditorMode?
     @State private var groupSheet: GroupEditorMode?
-    @State private var showRestoreAlert = false
-    @State private var groupToDelete: TaskGroup?
-    @State private var taskToDelete: OshitakuTask?
 
     var body: some View {
         NavigationStack {
             List {
                 groupSection
-                notificationSection
-                tasksSection
-                actionsSection
             }
-            .navigationTitle("せってい")
+            .scrollContentBackground(.hidden)
+            .background(BoardBackground().ignoresSafeArea())
+            .navigationTitle("設定")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("とじる") {
+                    Button("閉じる") {
                         dismiss()
-                    }
-                }
-            }
-            .alert("もとにもどす", isPresented: $showRestoreAlert) {
-                Button("やめる", role: .cancel) {}
-                Button("もどす", role: .destructive) {
-                    store.restoreSelectedGroupDefaults()
-                }
-            } message: {
-                Text("\(store.selectedGroupName) のリストを初期状態に戻します。")
-            }
-            .alert(
-                "通知設定",
-                isPresented: Binding(
-                    get: { store.notificationAlertMessage != nil },
-                    set: { newValue in
-                        if !newValue {
-                            store.clearNotificationAlert()
-                        }
-                    }
-                )
-            ) {
-                Button("OK", role: .cancel) {
-                    store.clearNotificationAlert()
-                }
-            } message: {
-                Text(store.notificationAlertMessage ?? "")
-            }
-            .confirmationDialog(
-                "グループを削除",
-                isPresented: Binding(
-                    get: { groupToDelete != nil },
-                    set: { newValue in
-                        if !newValue {
-                            groupToDelete = nil
-                        }
-                    }
-                ),
-                presenting: groupToDelete
-            ) { group in
-                Button("削除", role: .destructive) {
-                    store.deleteGroup(id: group.id)
-                    groupToDelete = nil
-                }
-                Button("キャンセル", role: .cancel) {
-                    groupToDelete = nil
-                }
-            } message: { group in
-                Text("「\(group.name)」を削除します。")
-            }
-            .confirmationDialog(
-                "タスクを削除",
-                isPresented: Binding(
-                    get: { taskToDelete != nil },
-                    set: { newValue in
-                        if !newValue {
-                            taskToDelete = nil
-                        }
-                    }
-                ),
-                presenting: taskToDelete
-            ) { task in
-                Button("削除", role: .destructive) {
-                    store.deleteTask(id: task.id)
-                    taskToDelete = nil
-                }
-                Button("キャンセル", role: .cancel) {
-                    taskToDelete = nil
-                }
-            } message: { task in
-                Text("「\(task.name)」を削除します。")
-            }
-            .sheet(item: $taskSheet) { sheet in
-                switch sheet {
-                case .add:
-                    TaskEditorSheet(
-                        title: "あたらしいおしたく",
-                        saveLabel: "ついか"
-                    ) { emoji, name in
-                        store.addTask(emoji: emoji, name: name)
-                    }
-                case .edit(let task):
-                    TaskEditorSheet(
-                        title: "おしたくをへんしゅう",
-                        initialEmoji: task.emoji,
-                        initialName: task.name,
-                        saveLabel: "ほぞん"
-                    ) { emoji, name in
-                        store.updateTask(id: task.id, emoji: emoji, name: name)
                     }
                 }
             }
@@ -834,16 +898,16 @@ struct SettingsView: View {
                 switch sheet {
                 case .add:
                     GroupEditorSheetView(
-                        title: "あたらしいグループ",
-                        saveLabel: "ついか"
+                        title: "新しいグループ",
+                        saveLabel: "追加"
                     ) { groupName in
                         store.addGroup(name: groupName)
                     }
                 case .edit(let group):
                     GroupEditorSheetView(
-                        title: "グループ名をへんこう",
+                        title: "グループ名を変更",
                         initialName: group.name,
-                        saveLabel: "ほぞん"
+                        saveLabel: "保存"
                     ) { groupName in
                         store.renameGroup(id: group.id, name: groupName)
                     }
@@ -852,47 +916,19 @@ struct SettingsView: View {
         }
     }
 
-    private var indexedTasks: [(offset: Int, element: OshitakuTask)] {
-        Array(store.selectedTasks.enumerated())
-    }
-
     @ViewBuilder
     private var groupSection: some View {
-        Section("おしたくグループ") {
+        Section("グループ") {
+            Text("タスク設定画面で、グループ名の変更や削除ができます。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
             ForEach(store.groups) { group in
-                HStack(spacing: 10) {
-                    Button {
-                        store.selectGroup(id: group.id)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text(group.name)
-                                .foregroundStyle(.primary)
-                            if store.selectedGroupID == group.id {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.blue)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
-                    Button {
-                        groupSheet = .edit(group)
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.blue)
-
-                    if store.groups.count > 1 {
-                        Button(role: .destructive) {
-                            groupToDelete = group
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .buttonStyle(.borderless)
-                    }
+                NavigationLink {
+                    GroupTaskSettingsView(groupID: group.id)
+                        .environmentObject(store)
+                } label: {
+                    Text(group.name)
                 }
             }
 
@@ -902,28 +938,164 @@ struct SettingsView: View {
             .font(.headline)
         }
     }
+}
+
+struct GroupTaskSettingsView: View {
+    @EnvironmentObject private var store: TaskStore
+    @Environment(\.dismiss) private var dismiss
+
+    let groupID: String
+
+    @State private var taskSheet: TaskEditorMode?
+    @State private var taskToDelete: OshitakuTask?
+    @State private var showDeleteGroupAlert = false
+    @State private var groupNameDraft = ""
+    @State private var notificationsEnabledDraft = false
+    @State private var notificationTimeDraft = TaskGroup.defaultNotificationTime()
+    @State private var tasksDraft: [OshitakuTask] = []
+
+    private var indexedTasks: [(offset: Int, element: OshitakuTask)] {
+        Array(tasksDraft.enumerated())
+    }
+
+    private var targetGroupName: String {
+        let trimmed = groupNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "グループ" : trimmed
+    }
+
+    var body: some View {
+        List {
+            groupSettingsSection
+            notificationSection
+            tasksSection
+            dangerSection
+        }
+        .scrollContentBackground(.hidden)
+        .background(BoardBackground().ignoresSafeArea())
+        .dismissKeyboardOnTap()
+        .scrollDismissesKeyboard(.interactively)
+        .environment(\.editMode, .constant(.active))
+        .navigationTitle("タスク設定")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .accessibilityLabel("戻る")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("保存") {
+                    saveAll()
+                }
+                .fontWeight(.bold)
+            }
+        }
+        .onAppear {
+            loadDraft()
+        }
+        .alert(
+            "通知設定",
+            isPresented: Binding(
+                get: { store.notificationAlertMessage != nil },
+                set: { newValue in
+                    if !newValue {
+                        store.clearNotificationAlert()
+                    }
+                }
+            )
+        ) {
+            if store.notificationAlertCanOpenSettings {
+                Button("設定を開く") {
+                    store.openAppSettings()
+                    store.clearNotificationAlert()
+                }
+            }
+            Button("OK", role: .cancel) {
+                store.clearNotificationAlert()
+            }
+        } message: {
+            Text(store.notificationAlertMessage ?? "")
+        }
+        .alert("グループを削除", isPresented: $showDeleteGroupAlert) {
+            Button("キャンセル", role: .cancel) {}
+            Button("削除", role: .destructive) {
+                store.deleteGroup(id: groupID)
+                dismiss()
+            }
+        } message: {
+            Text("「\(targetGroupName)」を削除します。この操作は取り消せません。")
+        }
+        .alert(
+            "タスクを削除",
+            isPresented: Binding(
+                get: { taskToDelete != nil },
+                set: { newValue in
+                    if !newValue {
+                        taskToDelete = nil
+                    }
+                }
+            ),
+            presenting: taskToDelete
+        ) { task in
+            Button("キャンセル", role: .cancel) {
+                taskToDelete = nil
+            }
+            Button("削除", role: .destructive) {
+                tasksDraft.removeAll(where: { $0.id == task.id })
+                taskToDelete = nil
+            }
+        } message: { task in
+            Text("「\(task.name)」を削除します。")
+        }
+        .sheet(item: $taskSheet) { sheet in
+            switch sheet {
+            case .add:
+                TaskEditorSheet(
+                    title: "新しいタスク",
+                    saveLabel: "追加"
+                ) { emoji, name in
+                    tasksDraft.append(
+                        OshitakuTask(
+                            id: UUID().uuidString,
+                            emoji: emoji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "⭐" : emoji,
+                            name: name,
+                            completed: false
+                        )
+                    )
+                }
+            case .edit:
+                EmptyView()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var groupSettingsSection: some View {
+        Section("グループ設定") {
+            TextField("グループ名", text: $groupNameDraft)
+                .textInputAutocapitalization(.never)
+        }
+    }
 
     @ViewBuilder
     private var notificationSection: some View {
-        Section("\(store.selectedGroupName) の通知") {
+        Section("\(targetGroupName) の通知") {
             Toggle(
                 "通知する",
-                isOn: Binding(
-                    get: { store.selectedGroupNotificationsEnabled },
-                    set: { store.setSelectedGroupNotificationEnabled($0) }
-                )
+                isOn: $notificationsEnabledDraft
             )
 
-            if store.selectedGroupNotificationsEnabled {
+            if notificationsEnabledDraft {
                 DatePicker(
                     "通知時間",
-                    selection: Binding(
-                        get: { store.selectedGroupNotificationTime },
-                        set: { store.setSelectedGroupNotificationTime($0) }
-                    ),
+                    selection: $notificationTimeDraft,
                     displayedComponents: .hourAndMinute
                 )
-                Text("毎日この時間に、\(store.selectedGroupName) を通知します。")
+                Text("毎日この時間に、\(targetGroupName) を通知します。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -932,7 +1104,7 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var tasksSection: some View {
-        Section("\(store.selectedGroupName) のタスク") {
+        Section("\(targetGroupName) のタスク") {
             if indexedTasks.isEmpty {
                 Text("タスクがありません")
                     .foregroundStyle(.secondary)
@@ -940,20 +1112,29 @@ struct SettingsView: View {
                 ForEach(indexedTasks, id: \.element.id) { item in
                     taskRow(index: item.offset, task: item.element)
                 }
+                .onMove { source, destination in
+                    tasksDraft.move(fromOffsets: source, toOffset: destination)
+                }
             }
-        }
-    }
 
-    @ViewBuilder
-    private var actionsSection: some View {
-        Section {
             Button("＋ タスクを追加") {
                 taskSheet = .add
             }
             .font(.headline)
+        }
+    }
 
-            Button("🔄 このリストを初期状態に戻す", role: .destructive) {
-                showRestoreAlert = true
+    @ViewBuilder
+    private var dangerSection: some View {
+        Section {
+            if store.groups.count > 1 {
+                Button("このグループを削除", role: .destructive) {
+                    showDeleteGroupAlert = true
+                }
+            } else {
+                Text("グループは最低1つ必要です")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -969,35 +1150,10 @@ struct SettingsView: View {
             Text(task.emoji)
                 .font(.title3)
 
-            Text(task.name)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+            TextField("タスク名", text: taskNameBinding(for: task.id))
+                .textInputAutocapitalization(.never)
 
             Spacer()
-
-            Button {
-                store.moveTaskUp(id: task.id)
-            } label: {
-                Image(systemName: "chevron.up")
-            }
-            .buttonStyle(.borderless)
-            .disabled(index == 0)
-
-            Button {
-                store.moveTaskDown(id: task.id)
-            } label: {
-                Image(systemName: "chevron.down")
-            }
-            .buttonStyle(.borderless)
-            .disabled(index == indexedTasks.count - 1)
-
-            Button {
-                taskSheet = .edit(task)
-            } label: {
-                Image(systemName: "square.and.pencil")
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.blue)
 
             Button(role: .destructive) {
                 taskToDelete = task
@@ -1007,6 +1163,73 @@ struct SettingsView: View {
             .buttonStyle(.borderless)
         }
     }
+
+    private func loadDraft() {
+        guard let group = store.groups.first(where: { $0.id == groupID }) else { return }
+        store.selectGroup(id: groupID)
+        groupNameDraft = group.name
+        notificationsEnabledDraft = group.notificationsEnabled
+        notificationTimeDraft = group.notificationTime
+        tasksDraft = group.tasks
+    }
+
+    private func saveAll() {
+        let trimmedName = groupNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+        let tasksSnapshot = tasksDraft
+        let notificationTime = notificationTimeDraft
+        let wantsNotification = notificationsEnabledDraft
+
+        if wantsNotification {
+            Task {
+                let granted = await NotificationScheduler.requestAuthorizationIfNeeded()
+                await MainActor.run {
+                    if granted {
+                        store.updateGroupSettings(
+                            id: groupID,
+                            name: trimmedName,
+                            tasks: tasksSnapshot,
+                            notificationsEnabled: true,
+                            notificationTime: notificationTime
+                        )
+                        dismiss()
+                    } else {
+                        notificationsEnabledDraft = false
+                        store.updateGroupSettings(
+                            id: groupID,
+                            name: trimmedName,
+                            tasks: tasksSnapshot,
+                            notificationsEnabled: false,
+                            notificationTime: notificationTime
+                        )
+                        store.showNotificationPermissionAlert()
+                    }
+                }
+            }
+            return
+        }
+
+        store.updateGroupSettings(
+            id: groupID,
+            name: trimmedName,
+            tasks: tasksSnapshot,
+            notificationsEnabled: false,
+            notificationTime: notificationTime
+        )
+        dismiss()
+    }
+
+    private func taskNameBinding(for taskID: String) -> Binding<String> {
+        Binding(
+            get: {
+                tasksDraft.first(where: { $0.id == taskID })?.name ?? ""
+            },
+            set: { newValue in
+                guard let index = tasksDraft.firstIndex(where: { $0.id == taskID }) else { return }
+                tasksDraft[index].name = newValue
+            }
+        )
+    }
 }
 
 struct TaskStepRow: View {
@@ -1015,50 +1238,58 @@ struct TaskStepRow: View {
     let onToggle: () -> Void
 
     var body: some View {
-        Button {
-            onToggle()
-        } label: {
-            HStack(spacing: 12) {
-                Text("\(order)")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(
-                        Circle().fill(task.completed ? Color.green : Color.blue)
-                    )
+        HStack(spacing: 12) {
+            Text("\(order)")
+                .font(.title3.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(
+                    Circle().fill(task.completed ? Color.green : Color.blue)
+                )
 
-                Text(task.emoji)
-                    .font(.system(size: 34))
+            Text(task.emoji)
+                .font(.system(size: 34))
 
-                Text(task.name)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(task.completed ? Color.green : Color.primary)
-                    .strikethrough(task.completed)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            Text(task.name)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(task.completed ? Color.green : Color.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                VStack(spacing: 4) {
-                    Image(systemName: task.completed ? "checkmark.circle.fill" : "circle")
-                        .font(.title2.weight(.bold))
-                        .foregroundStyle(task.completed ? Color.green : Color.secondary)
-
-                    if task.completed {
-                        Text("できた")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.red)
-                    }
+            HStack(spacing: 6) {
+                Image(systemName: task.completed ? "checkmark.square.fill" : "square")
+                if task.completed {
+                    Text("できた")
                 }
             }
-            .padding(.vertical, 14)
-            .padding(.horizontal, 14)
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(task.completed ? Color.white : Color.blue)
+            .padding(.horizontal, task.completed ? 12 : 10)
+            .padding(.vertical, 8)
             .background(
-                task.completed ? Color.green.opacity(0.14) : Color(.secondarySystemBackground),
-                in: RoundedRectangle(cornerRadius: 16)
+                task.completed ? Color.green : Color.clear,
+                in: Capsule()
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(task.completed ? Color.green.opacity(0.6) : Color(.separator).opacity(0.35), lineWidth: 1.2)
+                Capsule()
+                    .stroke(task.completed ? Color.green : Color.blue.opacity(0.7), lineWidth: 1.8)
             )
         }
+        .padding(.vertical, 14)
+        .padding(.horizontal, 14)
+        .background(
+            task.completed ? Color.green.opacity(0.14) : Color(.secondarySystemBackground),
+            in: RoundedRectangle(cornerRadius: 16)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(task.completed ? Color.green.opacity(0.6) : Color(.separator).opacity(0.35), lineWidth: 1.2)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onToggle()
+        }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(task.completed ? "チェックを外す" : "準備できたのでチェックする")
         .buttonStyle(.plain)
         .animation(.spring(response: 0.22, dampingFraction: 0.78), value: task.completed)
     }
@@ -1076,8 +1307,11 @@ struct CelebrationOverlay: View {
                 }
 
             VStack(spacing: 10) {
-                Text("🎉")
-                    .font(.system(size: 78))
+                Image("Ohisama")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 136, height: 136)
+                    .accessibilityHidden(true)
                 Text("ぜんぶできたね！")
                     .font(.largeTitle.weight(.black))
                     .foregroundStyle(.white)
@@ -1135,8 +1369,8 @@ struct TaskEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("なまえ") {
-                    TextField("なまえをいれてね", text: $name)
+                Section("名前") {
+                    TextField("名前を入力", text: $name)
                         .textInputAutocapitalization(.never)
                 }
 
@@ -1164,11 +1398,13 @@ struct TaskEditorSheet: View {
                     .padding(.vertical, 4)
                 }
             }
+            .dismissKeyboardOnTap()
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("やめる") {
+                    Button("キャンセル") {
                         dismiss()
                     }
                 }
@@ -1217,11 +1453,13 @@ struct GroupEditorSheetView: View {
                     TextField("例: 朝の準備", text: $name)
                 }
             }
+            .dismissKeyboardOnTap()
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("やめる") {
+                    Button("キャンセル") {
                         dismiss()
                     }
                 }
@@ -1238,6 +1476,21 @@ struct GroupEditorSheetView: View {
             }
         }
         .presentationDetents([.medium])
+    }
+}
+
+private extension View {
+    func dismissKeyboardOnTap() -> some View {
+        simultaneousGesture(
+            TapGesture().onEnded {
+                UIApplication.shared.sendAction(
+                    #selector(UIResponder.resignFirstResponder),
+                    to: nil,
+                    from: nil,
+                    for: nil
+                )
+            }
+        )
     }
 }
 
